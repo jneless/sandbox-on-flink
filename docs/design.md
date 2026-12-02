@@ -2,8 +2,9 @@
 
 用 Apache Flink 运行 agent benchmark，并把 ATIF 轨迹直接写入数据湖。用户只写一份 YAML。
 
-- 状态：草案 v0.2（2026-12-03），附本地 PoC（第 13 节）
-- 基线版本：Flink 2.3、Harbor task 格式 1.4、ATIF v1.8、Lance Java SDK 15.0
+- 状态：草案 v0.3（2026-12-03），附本地 PoC（第 13 节）
+- v0.3 的主要变化：沙箱从“TM 内的嵌套容器”改为“TM pod 的第二个容器”，一个 TM 只有一个 slot。原因和备选方案见 9.10 节。
+- 基线版本：Flink 2.3、Harbor task 格式 1.4、ATIF v1.8、Lance Java SDK 15.0、Kubernetes 加 Kata Containers
 - 文中的关键论断标注了来源：**[文档]** 表示已对照官方文档核实，**[PoC]** 表示本地 PoC 已验证，**[推断]** 表示根据机制推导、尚未验证，**[未核实]** 表示没有找到文档依据。
 
 ## 1. 背景与目标
@@ -41,7 +42,8 @@ Harbor 这类 agent 评测框架在大规模运行时有五个问题：
 | execution | 一个 trial 的一次实际运行。重试或故障恢复会产生新的 execution |
 | run | 一份 YAML 的一次提交 |
 | 资源类 | 沙箱规格相同的一组 trial，由平台定义 |
-| 沙箱 | 运行一个 trial 的容器（多容器 task 为一组容器） |
+| 沙箱 | 运行一个 trial 的容器。在集群上，它是 TM pod 里的第二个容器 |
+| runner | 沙箱容器里的一个小程序，替 TM 容器在沙箱内执行命令 |
 
 ## 2. 角色与边界
 
@@ -57,7 +59,7 @@ Harbor 这类 agent 评测框架在大规模运行时有五个问题：
 
 - **用户 YAML 里只能出现三类内容**：评测什么（task、agent、model、attempt）、写到哪里（sink）、少量运行意图（名字、并发上限、重试）。其他键一律被拒绝 **[PoC]**，所以平台细节不可能渗透进用户接口。
 - **容器、资源、网络、镜像、Flink 参数全部属于平台配置**，在一份用户看不到的 `platform.yaml` 里。
-- **Kata 只在 Flink 这一层被感知**。TaskManager 已经运行在 Kata 之上：平台方在 TM 的 pod template 里指定 RuntimeClass，trial 的容器运行在 TM pod 内部。容器团队看到的只是普通的 Flink pod，不需要为 agent 评测提供任何专门的沙箱服务。
+- **Kata 只在 Flink 这一层被感知**。TaskManager 已经运行在 Kata 之上：平台方在 TM 的 pod template 里指定 RuntimeClass，trial 的沙箱是同一个 pod 里的第二个容器，由 K8s 和 Kata 直接拉起。容器团队看到的只是普通的 Flink pod，不需要为 agent 评测提供任何专门的沙箱服务。
 
 ## 3. 关键设计决策
 
@@ -65,14 +67,15 @@ Harbor 这类 agent 评测框架在大规模运行时有五个问题：
 |---|---|---|
 | D1 | 用户接口是一份 YAML 加一个提交服务；平台细节放在独立的平台配置里 | 第 2 节的边界 |
 | D2 | 一个 trial 是一个 FLIP-27 source split，运行 trial 就是"读取"这个 split | 调度器（SplitEnumerator）在 JM 上，天然有按需派发、失败回收、状态进 checkpoint 的能力 **[PoC]** |
-| D3 | 一个 slot 同时只运行一个沙箱 | slot 的资源规格就是沙箱的资源预算，资源记账完全交给 Flink |
-| D4 | TM pod 是 Kata 微虚机，trial 容器运行在 TM pod 内部 | slot 不是隔离边界，且每个 task 自带镜像；TM 已基于 Kata，对宿主节点的隔离由虚机边界保证 |
+| D3 | 一个 TM 只有一个 slot，一个 pod 同时只运行一个沙箱 | slot、pod、沙箱一一对应：资源直接写在 pod template 上由 K8s 执行，一个 pod 丢失只影响一个 trial |
+| D4 | TM pod 是 Kata 微虚机，里面有两个容器：TM 容器和沙箱容器 | 沙箱由 K8s 和 Kata 作为 pod 的一部分拉起，TM 内部不需要容器运行时；TM 容器负责监督不可信的沙箱（9.2） |
 | D5 | 执行链路只用 forward 连接，source 和 sink 链在一起 | 每条并行链是独立的 failover region，局部故障只影响一个 trial **[PoC]** |
 | D6 | sink 没有全局 committer 时用单作业；有全局 committer 时拆成执行和入湖两个作业 | Lance 的并发 append 不冲突，可以每条链各自提交 **[PoC]**；Paimon 和 Iceberg 的全局 committer 会把所有链连成一个 region |
 | D7 | trial 内部的失败是数据，不是异常 | 避免一个 trial 的问题触发 Flink 的故障恢复 **[PoC]** |
 | D8 | 至少执行一次，按 `execution_id` 记录全部运行，查询时取最新 | trial 不可能精确一次执行，但结果可以做到不丢不重 |
-| D9 | 资源类由平台定义，task 按 `task.toml` 声明的资源自动归类 | Flink 的资源绑定在作业图上，不能按记录动态变化；用户不应该关心 slot |
+| D9 | 资源类由平台定义，每个资源类一份 pod template；task 按 `task.toml` 声明的资源自动归类 | 用户不应该关心 pod 和 slot；同一个 Flink 集群里 TM 规格相同，所以资源按类划分 |
 | D10 | trial 的执行逻辑（driver）和 agent 适配是平台侧的扩展点 | PoC 实现了不依赖 Harbor 的 driver；需要更多 agent 时可以接入 Harbor 的适配（Apache-2.0 **[文档]**） |
+| D11 | trial 的镜像在派发时确定：调度器把目标 pod 的沙箱容器镜像改成 trial 的镜像 | Flink 先申请 pod、后派发 trial，pod 创建时还不知道它要跑哪个 trial；K8s 允许修改运行中 pod 的容器镜像 **[文档]** |
 
 ## 4. 概念映射
 
@@ -82,7 +85,7 @@ Harbor 这类 agent 评测框架在大规模运行时有五个问题：
 | Trial | 一个 source split |
 | Job | 一次 run，对应一个执行作业 |
 | Orchestrator（`n_concurrent_trials`） | TrialEnumerator 加上 source 的并行度 |
-| Environment 后端 | TM 内的沙箱运行时 |
+| Environment 后端 | TM pod 里的沙箱容器 |
 | Agent | driver 内的 agent 适配 |
 | Verifier | trial 生命周期中的 verify 阶段，默认与 agent 在同一个沙箱内 |
 | `jobs/` 目录、`harbor view` | sink 里的表，用 SQL 或 BI 查询 |
@@ -104,11 +107,11 @@ Harbor 这类 agent 评测框架在大规模运行时有五个问题：
      |          |  JobManager（HA）                                      |     K8s
      |          |    TrialEnumerator：队列 / 重试 / 并发组 / 镜像亲和     |     只看到
      |          |                                                        |     JM、TM pod
-     |          |  TaskManager pod（Kata 微虚机，按需申请）               |
-     |          |    slot:  TrialReader --forward--> Sink                |
-     |          |               |  启动、监控、收集                       |
-     |          |               v                                        |
-     |          |    pod 内的容器运行时:  [task 容器: agent, 然后 verifier] |
+     |          |  TaskManager pod（Kata 微虚机，按需申请，一个 pod 一个 slot）|
+     |          |    TM 容器:    TrialReader --forward--> Sink            |
+     |          |                   |  通过 runner 启动、监控、收集        |
+     |          |                   v                                    |
+     |          |    沙箱容器:   [task 镜像: agent, 然后 verifier]         |
      |          +---------------|----------------------------|-----------+
      |                          | 大文件                      | 结果、轨迹步骤、事件
      |                          v                            v
@@ -122,9 +125,9 @@ Harbor 这类 agent 评测框架在大规模运行时有五个问题：
 |---|---|
 | 单点 | JM HA 加 checkpoint：队列和结果都可恢复。YAML 服务无状态，可以多副本 |
 | 数据中转 | 小记录走 Flink 数据流直接入湖，大文件由 TM 直接写对象存储，没有中心进程 |
-| GPU 管理 | Flink 外部资源框架向 K8s 申请 GPU，按资源类隔离到不同的 TM 规格 |
-| 沙箱管理 | TM pod 内的容器运行时；K8s 层面只有 Flink 的 pod |
-| 沙箱存储 | 沙箱工作目录用 TM 的本地临时盘，trial 结束即上传并销毁 |
+| GPU 管理 | GPU 写在资源类的 pod template 里的沙箱容器上，由 K8s 分配 |
+| 沙箱管理 | 沙箱是 TM pod 里的第二个容器，由 K8s 和 Kata 拉起；K8s 层面只有 Flink 的 pod |
+| 沙箱存储 | 沙箱使用所在 pod 的临时存储，trial 结束即收走日志并丢弃沙箱 |
 
 ## 6. 用户接口
 
@@ -225,8 +228,8 @@ flink:
 
 | 配置项 | 内容 |
 |---|---|
-| 资源类 | 每类的沙箱规格、TM 规格、并发上限（见 7.3） |
-| TM pod template | Kata RuntimeClass、临时存储、镜像缓存卷 |
+| 资源类 | 每类一份 pod template：沙箱容器的 CPU、内存、GPU、临时存储，以及并发上限（见 7.3） |
+| TM pod template | Kata RuntimeClass、TM 容器和沙箱容器、拷入 runner 的 init 容器、共享卷（见 9.1） |
 | 网络 | 出口策略、镜像仓库和镜像站 |
 | LLM 网关 | 地址、凭据签发方式 |
 | 租户配额 | 每个用户或团队的并发上限和预算 |
@@ -239,33 +242,33 @@ flink:
 
 1. 加载 task 元数据，展开 `tasks × agents × attempts` 得到 trial 列表。
 2. 每个 task 按声明的资源归入一个资源类；超过平台上限的按上限执行（或按平台策略拒绝）。
-3. 按 TM 规格把资源类分组：纯 CPU 的类合并为一个执行作业，每个 GPU 类各一个执行作业。
-4. 每个资源类生成一条 `TrialSource -> Sink` 链，并行度为 `min(平台上限, 用户的 max-concurrency, trial 数)`。
+3. 每个资源类生成一个执行作业，使用该类的 pod template。
+4. 每个作业是一条 `TrialSource -> Sink` 链，并行度为 `min(平台上限, 用户的 max-concurrency, trial 数)`。一个 TM 一个 slot，所以 pod 数等于并行度。
 5. 在 sink 位置创建尚不存在的表。
 6. 以 Application Mode 通过 Flink Kubernetes Operator 提交。
 
 PoC 实现了第 1、4、5 步和第 2 步的上限处理，资源类只有一个，作业提交到进程内的 MiniCluster。
 
-### 7.3 资源类与 slot
+### 7.3 资源类、pod 与 slot
 
 资源类是平台概念。用户只在 `task.toml` 里声明 task 需要的资源（Harbor 本来就有这些字段），平台决定它落在哪一类。
 
-每个资源类对应一个 SlotSharingGroup，声明细粒度资源：
+每个资源类对应一份 TM pod template。一个 TM 只有一个 slot，所以 slot、pod、沙箱一一对应：
 
-| slot 资源项 | 取值 | 说明 |
+| 资源 | 写在哪里 | 由谁执行 |
 |---|---|---|
-| CPU | 资源类的沙箱 CPU | Flink 只做记账，实际限额由容器运行时的 cgroup 执行 |
-| task heap | 固定小值（约 256 MB） | Reader 自身用 |
-| task off-heap | 资源类的沙箱内存 | 这部分会计入 pod 的内存申请，但 JVM 不会占用，留给 trial 容器 **[推断]** |
-| 外部资源 `gpu` | 资源类的 GPU 数 | 通过外部资源框架映射到 `nvidia.com/gpu` **[文档]** |
+| 沙箱的 CPU、内存、临时存储 | pod template 里沙箱容器的资源 | K8s |
+| 沙箱的 GPU | 同上，例如 `nvidia.com/gpu` | K8s 的设备插件 |
+| TM 容器的 CPU 和内存 | Flink 的 TM 资源配置 | K8s |
 
-约束和处理方式：
+这样做的结果：
 
-- Flink 2.3 的细粒度资源管理仍是 MVP 特性，只支持 DataStream API **[文档]**。本设计只用 DataStream。
-- 原生 K8s 下同一集群的 TM 规格完全相同，GPU 数量按每个 TM 配置 **[文档]**。因此 TM 规格不同的资源类部署为不同的执行作业，由编译器自动拆分。
-- 带资源规格的 slot 不支持弹性伸缩 **[文档]**。benchmark 是有界作业，编译时就知道 trial 总数，并行度直接确定。trial 跑完后 subtask 结束，空闲的 TM 按超时自动释放。
+- 不再使用 Flink 的细粒度资源管理和外部资源框架。slot 没有资源规格，Flink 只需要知道一个 TM 有一个 slot。v0.2 里与它们相关的两个未验证假设随之消失。
+- 同一个 Flink 集群里所有 TM pod 的规格相同 **[文档]**，所以每个资源类是一个独立的执行作业，由编译器拆分。
+- 并行度在编译时确定，pod 数等于并行度。Flink 按 slot 需求申请 pod；reader 结束后 slot 空闲，pod 按超时释放。
+- TM 容器只做等待和 I/O，应该配得很小。Flink 的 TM 进程有固定的内存开销，估计每个 pod 在几百 MB 到 1 GB 之间，需要实测（16.1 的 H2）。
 
-PoC 没有使用细粒度资源管理：MiniCluster 里 slot 没有资源规格，沙箱限额直接由 Docker 的 `--cpus` 和 `--memory` 执行。
+PoC 运行在 MiniCluster 上，没有 pod。沙箱限额直接由 Docker 的 `--cpus` 和 `--memory` 执行。
 
 ## 8. 执行作业
 
@@ -297,10 +300,11 @@ Enumerator 运行在 JM 上，是整个 run 的调度器。
 
 Enumerator 的状态（待派发队列、是否已结束）随 checkpoint 持久化。
 
-设计上还有两项 PoC 没有实现：
+设计上还有三项 PoC 没有实现：
 
+- **设置镜像**：派发 trial 时，Enumerator 把目标 Reader 所在 pod 的沙箱容器镜像改成 trial 的镜像（9.3）。JM 本来就有管理 pod 的权限，TM 不需要新增权限。
 - **并发组**：例如限制同一模型端点的并发 trial 数，额度有空余时才派发。作用范围是单个 source；跨资源类的限流由 LLM 网关负责。
-- **镜像亲和**：Reader 上报所在 TM 已缓存的镜像，Enumerator 优先把同镜像的 trial 派给它。
+- **镜像亲和**：优先把 trial 派给所在节点已有该镜像的 pod。
 
 PoC 在提交时把矩阵全部展开后交给 Enumerator。trial 数达到百万级时应改为在 Enumerator 里惰性展开，状态里只保存游标。
 
@@ -308,7 +312,7 @@ PoC 在提交时把矩阵全部展开后交给 Enumerator。trial 数达到百�
 
 - 每个 Reader 同时只持有一个 split（决策 D3）。trial 在工作线程里运行，产出的记录进入队列，由 task 线程非阻塞地发往下游 **[PoC]**。
 - 一个 trial 在它的结果记录发往下游之后才算完成。因此一次 checkpoint 要么包含这个 split（恢复后重跑），要么包含这个 trial 的全部输出，不会出现输出了一半而 split 已经不在状态里的情况。
-- 恢复后 Reader 发现手里有 split，就以新的 `execution_id` 重新运行。运行前先清理这个 trial 遗留的沙箱（按容器标签识别）。
+- 恢复后 Reader 发现手里有 split，就以新的 `execution_id` 重新运行。运行前先清理这个 trial 遗留的沙箱。
 - Reader 不抛出 trial 层面的异常。只有自身逻辑错误或下游 sink 失败才会让 task 失败。
 
 ### 8.4 Trial 生命周期
@@ -319,11 +323,11 @@ ENV_STARTING -> AGENT_SETUP -> AGENT_RUNNING -> VERIFYING -> UPLOADING -> 终态
 
 | 阶段 | 动作 |
 |---|---|
-| ENV_STARTING | 准备镜像（拉取或构建），按资源预算启动 task 容器 |
+| ENV_STARTING | 准备沙箱。集群上是把沙箱容器的镜像改成 trial 的镜像，等它用新镜像重启；PoC 是拉取或构建镜像后启动 Docker 容器 |
 | AGENT_SETUP | 安装或拷入 agent，注入本次 trial 的模型地址和凭据 |
 | AGENT_RUNNING | 运行 agent，受 `agent.timeout_sec` 限制 |
 | VERIFYING | agent 结束后才把 `tests/` 拷进沙箱，运行 `tests/test.sh`，读取 `/logs/verifier/reward.json` 或 `reward.txt` **[文档]** |
-| UPLOADING | 把 `/logs`（含 `trajectory.json`）取出，销毁沙箱 |
+| UPLOADING | 取出 `/logs`（含 `trajectory.json`），丢弃沙箱。集群上 `/logs` 是共享卷，TM 容器直接读取 |
 
 每进入一个阶段发出一条事件记录，所以 trial 运行期间就有数据流出 **[PoC]**。
 
@@ -340,7 +344,7 @@ ENV_STARTING -> AGENT_SETUP -> AGENT_RUNNING -> VERIFYING -> UPLOADING -> 终态
 
 被故障恢复打断的 execution 没有终态，也不会写出结果行。它对应的 trial 会自动重跑，不计入重试次数。
 
-verify 默认必须和 agent 在同一个沙箱里执行，因为测试检查的是容器的最终状态。所以 run 和 verify 逻辑上是两个阶段，物理上是同一个 slot 里的连续两步。只读轨迹的评分（例如 LLM 评审）应该做成下游的独立算子。
+verify 默认必须和 agent 在同一个沙箱里执行，因为测试检查的是容器的最终状态。所以 run 和 verify 逻辑上是两个阶段，物理上是同一个沙箱里的连续两步。只读轨迹的评分（例如 LLM 评审）应该做成下游的独立算子。
 
 ### 8.5 拓扑
 
@@ -354,81 +358,118 @@ TrialSource  --forward-->  Sink writer  --forward-->  Sink committer
 - 整条链没有任何 shuffle，三个算子链成一个 task。每个并行 subtask 自成一个 failover region **[PoC]**：并行度为 3 时 Flink 建了 3 个 pipelined region，其中一条链失败时只重启了 1 个 task（见 13.3）。Flink 文档对 region 的定义是"通过 pipelined 数据交换相互通信的一组 task" **[文档]**，纯 forward 的并行链之间没有数据交换。
 - 这要求 sink 没有全局 committer。Lance 满足（见 10.2）。
 
-## 9. 沙箱运行时
+## 9. 沙箱
 
 ### 9.1 TM pod 结构
 
 ```
-TM pod（Kata 微虚机）
-├─ taskmanager 容器：TM JVM、driver、容器运行时
-├─ trial 容器：由 pod 内的容器运行时启动，每个 slot 一个
-└─ 临时卷：镜像层缓存、trial 工作目录
+TM pod（Kata 微虚机，由 Flink 按需创建，一个 pod 一个 slot）
+├─ init 容器：把 runner 程序拷进共享卷
+├─ TM 容器（flink-main-container）：TM JVM，运行 TrialReader、driver 和 sink
+├─ 沙箱容器：task 的镜像，入口是 runner，运行 agent 和 verifier
+└─ 共享卷：runner 的 socket、/logs
 ```
 
-- 所有 TM 仍然共用一个 pod template 和一个镜像，符合 Flink 原生 K8s 的模型 **[文档]**。task 自己的镜像由 pod 内的容器运行时拉取和运行。
-- 隔离分两层：trial 对宿主节点和其他 pod 是虚机边界（Kata 提供）；同一个 TM pod 内的 trial 之间、trial 和 TM JVM 之间是容器边界。
-- 如果某类 task 需要 trial 之间也是虚机边界，平台可以把该资源类配置成每个 TM 一个 slot，代价是每个 trial 多一个 JVM 的开销。
+- Flink 的 pod template 支持 init 容器和额外的容器 **[文档]**。所有 TM 共用一份 template，符合 Flink 原生 K8s 的模型。
+- Kata 是一个 pod 一个微虚机，pod 里的容器都由虚机内的 agent 启动 **[文档]**。所以 trial 之间、trial 与宿主节点之间是虚机边界；同一个 pod 里沙箱容器和 TM 容器之间是容器边界。
+- TM 内部没有容器运行时。沙箱容器由 kubelet 和 Kata 拉起，和任何 pod 里的容器一样。
 
-在 Kata pod 内运行容器运行时需要容器团队确认几件事，见第 15 节。
+### 9.2 TM 容器的作用
 
-### 9.2 运行时接口
+沙箱容器里运行的是不可信代码，TM 容器是它的监督者：
+
+1. **让这个 pod 成为 Flink 的一部分**。向 JobManager 注册 slot、发心跳、参与 checkpoint。Flink 只认 TaskManager：没有它，调度器不会把 trial 派到这个 pod，pod 挂了也没人知道。
+2. **监督 trial**。按顺序启动 agent、跑测试、执行超时、结束后清理。
+3. **持有凭据并写结果**。读取轨迹、转成记录、两阶段提交入表。湖和对象存储的凭据只存在于这个容器里。
+4. **和调度器对话**。上报终态，请求下一个 trial。
+
+它不能省。去掉它之后这四件事只有三个去处：放进沙箱容器，不可信代码就拿到了凭据，还能伪造自己的结果；放到 pod 外面的共享 TM 里，那是 9.10 的独立沙箱 pod；完全不要 TM，那就不再是 Flink 作业。
+
+它可以很薄：只做等待和 I/O，不做计算。
+
+### 9.3 沙箱容器的生命周期
+
+1. pod 创建时，沙箱容器用占位镜像启动，入口是 runner。
+2. 派发 trial 时，Enumerator 把沙箱容器的镜像改成 trial 的镜像。K8s 允许修改运行中 pod 的容器镜像 **[文档]**；kubelet 发现镜像变化后用新镜像重启这个容器。后一点在 Kata 运行时和 TM pod 的重启策略下是否成立 **[未核实]**。
+3. 新容器里 runner 启动，在共享卷上监听 socket。Reader 连上之后，trial 进入 AGENT_SETUP。
+4. Reader 通过 runner 执行命令：启动 agent、跑测试。命令的超时由 runner 在沙箱内执行。
+5. `/logs` 是共享卷，Reader 直接读取 `trajectory.json` 和 reward。
+6. trial 结束后 Reader 清空共享卷。下一个 trial 从第 2 步开始，容器重启带来全新的文件系统。
+
+pod 和 TM 的 JVM 在 trial 之间复用，容器不复用。
+
+镜像拉不下来时，沙箱容器停在等待状态。Reader 等待超时后把这次执行记为 ENV_ERROR。
+
+### 9.4 运行时接口
 
 运行时是平台侧的扩展点，接口只有七个方法 **[PoC]**：
 
 ```java
 interface SandboxRuntime {
-    String ensureImage(TrialSpec spec);                 // 拉取或构建
+    String ensureImage(TrialSpec spec);
     String start(String name, String image, double cpus, int memoryMb, Map<String, String> labels);
     Exec.Result exec(String sandbox, List<String> command, Map<String, String> env, String workdir, int timeoutSec);
     void copyIn(String sandbox, Path hostPath, String sandboxPath);
     void copyOut(String sandbox, String sandboxPath, Path hostDir);
     void remove(String sandbox);
-    void removeByLabel(String label);                   // 清理遗留沙箱
+    void removeByLabel(String label);
 }
 ```
 
-PoC 的实现是 `DockerSandboxRuntime`，通过 docker 命令行操作本机的 Docker。生产环境的实现对着 TM pod 内的容器运行时做同样的调用，上层代码不变。
+两种实现对同一个接口的含义不同，上层的 driver 不需要知道区别：
 
-### 9.3 资源限额
+| 方法 | Docker 实现（PoC 已有） | 双容器实现（集群，未实现） |
+|---|---|---|
+| `ensureImage`、`start` | 拉取或构建镜像，启动容器 | 等待沙箱容器以 trial 的镜像重启、runner 就绪 |
+| `exec` | `docker exec` | 通过 socket 让 runner 执行 |
+| `copyIn`、`copyOut` | `docker cp` | 读写共享卷 |
+| `remove` | 删除容器 | 清空共享卷；容器在下次换镜像时重建 |
+| `removeByLabel` | 按标签清理遗留容器 | 不需要，沙箱随 pod 存在 |
 
-- 每个 trial 容器的 CPU 和内存限额由容器运行时强制执行（PoC 用 `--cpus` 和 `--memory` **[PoC]**）。Flink 只负责让各 slot 的总和不超过 TM pod 的规格。
-- 命令超时在容器内部执行（`timeout`）。只杀掉容器外的客户端进程不会终止容器里的命令。
-- 磁盘：task 的 `storage_mb` 对应 trial 工作目录的配额。Flink 的资源模型没有磁盘维度，pod 的临时存储按 `每 TM 的 slot 数 × 资源类的磁盘上限` 写入 pod template。
-- 多容器 task（`environment/docker-compose.yaml` **[文档]**）整组容器共享一个 slot 的预算。PoC 不支持多容器 task。
+### 9.5 资源限额
 
-### 9.4 网络与凭据隔离
+- 沙箱容器的 CPU、内存、临时存储限额写在 pod template 上，由 K8s 执行（PoC 用 Docker 的 `--cpus` 和 `--memory` **[PoC]**）。
+- 沙箱容器因为内存超限被杀掉，不影响 TM 容器。Reader 把它记为这个 trial 的结果。
+- 命令的超时在沙箱内部执行。只杀掉沙箱外的客户端不会终止沙箱里的命令。
+- 多容器 task（`environment/docker-compose.yaml` **[文档]**）在这个形态下不支持：运行中的 pod 不能增加普通容器。需要时用 9.10 的独立沙箱 pod。
 
-- trial 容器接在 pod 内的独立网络上，出口规则按 `task.toml` 的 `network_mode` 和 `allowed_hosts` 生成。
-- 默认禁止 trial 容器访问：TM 自身的端口、K8s API、云厂商的 metadata 服务、集群内其他 pod。
-- trial 容器里不挂载任何 K8s ServiceAccount token、湖或对象存储的凭据。
+### 9.6 网络与凭据隔离
+
+TM 容器和沙箱容器共享 pod 的网络命名空间。这是这个形态的主要代价：沙箱里的代码能访问 TM 在本地监听的端口，而 NetworkPolicy 是 pod 级的，区分不了两个容器。对策：
+
+- Flink 内部通信开启双向 TLS，沙箱里的进程没有证书，连不上 TM 的端口。
+- 或者由 init 容器在 pod 内设置按用户区分的防火墙规则，禁止沙箱的用户访问 TM 的端口。这需要虚机内的网络管理权限。
+- pod 的出口用 NetworkPolicy 限制：只允许访问 JobManager、sink、LLM 网关和 task 声明的 `allowed_hosts`。
+
+凭据：
+
+- K8s 的 ServiceAccount token 只挂载进 TM 容器：在 pod 级关闭自动挂载，再显式挂给 TM 容器。
+- 湖和对象存储的凭据只在 TM 容器里。
 - LLM 凭据不直接进入沙箱。平台部署 LLM 网关：每个 trial 拿到一个只对网关有效、带预算上限、trial 结束即失效的临时 key。网关同时承担全局限流、token 和费用计量，它的请求日志还可以作为与 agent 无关的第二份轨迹来源。
 
 PoC 没有做网络隔离和凭据签发：trial 容器接在一个普通的 Docker 网络上，传给 agent 的是一个假的 key。
 
-### 9.5 镜像
+### 9.7 镜像
 
-- task 声明了 `docker_image` 时直接拉取；只有 `environment/Dockerfile` 时现场构建，以 `environment/` 目录的内容哈希作为标签，同一个 task 只构建一次 **[PoC]**。
-- 生产环境增加独立的预构建步骤：构建后推送到镜像仓库，TM 只拉取不构建。
-- 每个 TM 有本地镜像缓存，配合 8.2 的镜像亲和调度。
-- agent 的安装：PoC 把 agent 拷进容器。对需要安装依赖的 agent，每个 TM 把 agent 安装成只读目录、挂载进各个 trial 容器，避免每个 trial 重复安装。
+- 镜像由节点的容器运行时拉取，缓存是节点级的，同一节点上的 pod 共享。
+- pod 内没有构建能力。只有 `environment/Dockerfile` 的 task 必须预先构建并推送到镜像仓库，标签用 `environment/` 目录的内容哈希。PoC 用本机 Docker 现场构建，同一个 task 只构建一次 **[PoC]**。
+- agent 的安装：PoC 把 agent 拷进容器。对需要安装依赖的 agent，把它预先装成只读目录挂载进沙箱容器，避免每个 trial 重复安装。
 
-### 9.6 GPU
+### 9.8 GPU
 
 本设计涉及的 GPU 有三种用途，处理方式不同：
 
 | 用途 | 处理方式 |
 |---|---|
 | LLM 推理 | 不在本系统内，通过 HTTP 端点调用 |
-| task 环境需要 GPU（仿真、渲染；`task.toml` 的 `gpus`、`gpu_types`） | GPU 资源类。slot 声明 `gpu`，容器运行时把设备透传给 trial 容器 |
-| 轨迹的后处理需要 GPU（向量化、视频编码、打分模型） | 下游的普通算子，放在 GPU 的 SlotSharingGroup 里 |
+| task 环境需要 GPU（仿真、渲染；`task.toml` 的 `gpus`、`gpu_types`） | GPU 资源类。GPU 写在该类 pod template 的沙箱容器上，由 K8s 的设备插件分配 |
+| 轨迹的后处理需要 GPU（向量化、视频编码、打分模型） | 下游的普通作业 |
 
-Flink 的外部资源框架没有算子级的 GPU 隔离 **[文档]**。本设计由 TM 内的沙箱运行时维护设备号池，每个 slot 独占分配到的设备。
+一个 pod 只有一个沙箱，GPU 的归属由 K8s 决定，不需要 Flink 参与。GPU 需要透传进 Kata 微虚机，这一点要和容器团队确认（第 15 节）。PoC 只用 CPU。
 
-GPU 要先透传进 Kata 微虚机，再透传进 trial 容器，这条路径需要和容器团队一起验证（第 15 节）。PoC 只用 CPU。
+### 9.9 Driver 与 agent 适配
 
-### 9.7 Driver 与 agent 适配
-
-driver 是 slot 内真正执行单个 trial 的组件，也是平台侧的扩展点。它的约定只有一条：trial 内部无论出什么问题都不抛异常，把结果作为数据报告，最后一条记录一定是 trial 结果。
+driver 是 TM 容器里真正执行单个 trial 的组件，也是平台侧的扩展点。它的约定只有一条：trial 内部无论出什么问题都不抛异常，把结果作为数据报告，最后一条记录一定是 trial 结果。
 
 PoC 实现的 `NativeTrialDriver` 不依赖 Harbor，直接按 8.4 的生命周期操作沙箱。agent 通过 `AgentAdapter` 接入：
 
@@ -442,6 +483,15 @@ interface AgentAdapter {
 agent 适配的约定是把 ATIF 轨迹写到沙箱里的 `/logs/agent/trajectory.json`。PoC 内置一个 `mini` agent：一段只用 Python 标准库的工具调用循环，请求 OpenAI 兼容的接口，在容器里执行 bash 命令，边运行边写 ATIF v1.8。
 
 接入 Claude Code、OpenHands 这类真实 agent 有两条路：逐个写 `AgentAdapter`，或者实现一个把 Harbor 当库调用的 driver 来复用它的全部适配。Harbor 的环境后端可以通过 import path 替换 **[文档]**，但它的文档没有描述单 trial 的入口 **[未核实]**，需要读源码确认。
+
+### 9.10 备选方案
+
+| 形态 | 做法 | 没有选它的原因 |
+|---|---|---|
+| TM 内嵌套容器（v0.2 的设计） | TM pod 内运行容器运行时，由它启动 trial 容器；一个 TM 多个 slot | 需要在 Kata pod 内运行容器运行时，这一点没有验证，是 v0.2 最大的风险；GPU 要透传两层 |
+| 独立沙箱 pod | Reader 通过 K8s API 为每个 trial 创建一个独立的 pod，少量共享的 TM 只负责驱动 | 沙箱 pod 不归 Flink 管，“K8s 只看到 Flink 的 pod”不再成立；slot 只剩驱动位的含义 |
+
+独立沙箱 pod 有双容器形态做不到的事：镜像和资源都能按 trial 指定，支持多容器 task，每个 trial 是全新的虚机，沙箱不随 TM 或 JM 的重启而消失。如果这些变成硬需求，或者 16.1 的 H1 不成立，就把它作为 `SandboxRuntime` 的又一种实现加进来，上层不变。
 
 ## 10. 数据面
 
@@ -546,9 +596,9 @@ Flink 保证的是队列和结果可恢复：任何故障之后，没跑完的 t
 | 故障 | Flink 的行为 | 第一阶段的影响 | 第二阶段（11.4） |
 |---|---|---|---|
 | trial 内部失败（超时、沙箱崩溃、verify 失败） | 无，Reader 不抛异常 | 记为结果，按策略重试 **[PoC]** | 相同 |
-| 单条链的 task 失败 | 只重启该 region | 重跑该 slot 的一个 trial **[PoC]** | TM 存活则接管 |
-| TM 丢失 | 重启该 TM 上的各条链，申请新 TM | 重跑该 TM 上的 trial | 相同，沙箱已随 TM 消失 |
-| JM 故障切换 | 所有 task 从最近的 checkpoint 重启 **[推断]** | 重跑全部在途 trial | TM 存活，全部接管 |
+| 单条链的 task 失败 | 只重启该 region | 重跑一个 trial **[PoC]** | pod 存活则接管 |
+| TM pod 丢失 | 重启它上面的那一条链，申请新 pod | 重跑一个 trial | 相同，沙箱已随 pod 消失 |
+| JM 故障切换 | 所有 task 从最近的 checkpoint 重启 **[推断]** | 重跑全部在途 trial | pod 存活，全部接管 |
 | checkpoint 连续失败超过容忍值 | 全局重启 | 重跑全部在途 trial | 全部接管 |
 | sink 位置长时间不可写 | 各条链陆续失败重启 | 可能重跑全部在途 trial | 全部接管 |
 | Enumerator 抛异常 | 全局重启 | 重跑全部在途 trial | 全部接管 |
@@ -567,14 +617,17 @@ Flink 保证的是队列和结果可恢复：任何故障之后，没跑完的 t
 | JM 高可用 | K8s HA | 解决单点 |
 | Enumerator 代码 | 内部捕获所有异常并降级 | 它的异常会导致全局重启 |
 
-### 11.4 第二阶段：沙箱守护进程与接管
+### 11.4 第二阶段：task 重启后接管沙箱
 
 目标是让 trial 的生命周期脱离 Flink task 的生命周期，使全局重启不再导致重跑。
 
-- 每个 TM pod 里运行一个沙箱守护进程，独立于 task 线程。task 被取消时，沙箱继续运行。
+双容器形态已经具备前提：沙箱容器里的 runner 独立于 TM 容器里的 task 线程。JM 切换这类全局重启只重启 task，pod、TM 进程和沙箱容器都还在。
+
 - 在途 trial 的归属从 Reader 的状态移到 Enumerator 的状态。
-- task 重新部署后，Reader 向本机守护进程查询存活的沙箱并上报，Enumerator 把对应的 trial 优先派回这个 Reader。Reader 重新连接沙箱，从上次的位置继续收集输出。
-- 没有被认领的 trial 才重新入队运行。没有对应 trial 的沙箱由守护进程按超时清理。
+- task 重新部署后，Reader 向本 pod 的 runner 查询正在运行的 trial 并上报。Enumerator 把这个 trial 派回这个 Reader，Reader 从上次的位置继续收集输出。
+- 没有被认领的 trial 才重新入队。Enumerator 给某个 pod 设置新镜像时，那里遗留的沙箱自然被替换。
+
+TM 容器自身崩溃或 pod 丢失时，沙箱也随之消失，trial 重跑，这一点不变。
 
 这个阶段不改 Flink，但实现复杂度明显高于第一阶段，需要单独设计。
 
@@ -589,36 +642,39 @@ Flink 保证的是队列和结果可恢复：任何故障之后，没跑完的 t
 | Checkpoint，task 结束后继续 checkpoint | 队列、在途 trial、sink 提交的一致性 | 是 |
 | Region failover | 把局部故障的影响限制在一条链 | 是 |
 | JM HA、Application Mode、Flink Kubernetes Operator | 消除单点，作业生命周期管理 | 否（MiniCluster） |
-| 细粒度资源管理 | slot 即沙箱预算 | 否 |
-| 外部资源框架 | 向 K8s 申请 GPU | 否 |
-| 原生 K8s 资源管理、pod template | 按需申请和释放 TM，指定 Kata RuntimeClass | 否 |
+| 原生 K8s 资源管理 | 按 slot 需求申请和释放 TM pod | 否 |
+| pod template | Kata RuntimeClass、双容器、init 容器、共享卷、沙箱的资源 | 否 |
 | FileSystem 插件 | 上传大文件 | 否（本地文件） |
 | Async I/O | 下游的 LLM 评审 | 否 |
 
+v0.2 计划使用、现在不再需要的机制：细粒度资源管理和外部资源框架。一个 TM 一个 slot 之后，沙箱的资源和 GPU 都写在 pod template 上。
+
 ### 12.2 在 Flink 之上新建
 
-| 组件 | PoC 状态 |
+| 组件 | 状态 |
 |---|---|
-| YAML 规范、校验、编译器 | 已实现（单资源类） |
-| YAML 服务和命令行 | 已实现（进程内提交，无取消接口） |
-| TrialSource（Enumerator 加 Reader） | 已实现（无并发组、无镜像亲和） |
-| 沙箱运行时 | 已实现 Docker 版（无网络隔离） |
-| Driver 和 agent 适配 | 已实现 native driver 和 mini agent |
-| ATIF 展开和表映射 | 已实现 |
-| Lance sink | 已实现（无提交去重） |
+| YAML 规范、校验、编译器 | PoC 已实现（单资源类） |
+| YAML 服务和命令行 | PoC 已实现（进程内提交，无取消接口） |
+| TrialSource（Enumerator 加 Reader） | PoC 已实现（无并发组、无镜像亲和） |
+| Driver 和 agent 适配 | PoC 已实现 native driver 和 mini agent |
+| ATIF 展开和表映射 | PoC 已实现 |
+| Lance sink | PoC 已实现（无提交去重） |
+| 沙箱运行时的 Docker 实现 | PoC 已实现（无网络隔离） |
+| 沙箱运行时的双容器实现 | 未实现 |
+| runner（沙箱容器里执行命令的程序）和拷入它的 init 容器 | 未实现 |
+| Enumerator 设置 pod 的沙箱镜像 | 未实现 |
+| 双容器的 TM pod template | 未实现 |
 | LLM 网关对接 | 未实现 |
 
 ### 12.3 Flink 的缺口
 
-这些都有绕过方式，不阻塞本设计，但值得向上游提出。
+这些都有绕过方式，不阻塞本设计。
 
 | 缺口 | 现状 | 本设计的绕过方式 |
 |---|---|---|
-| 异构 TM | 原生 K8s 下 TM 规格相同，文档只把异构 TM 列为未来方向 **[文档]** | 按 TM 规格拆成多个执行作业 |
-| GPU 的 slot 级隔离 | "目前没有算子级隔离" **[文档]** | 沙箱运行时自己分配设备号 |
-| 带资源规格的 slot 的弹性伸缩 | 不支持 **[文档]** | 有界作业在编译期确定并行度 |
-| JM 故障切换时保留运行中的 task | 不支持，全部重启 **[推断]** | 第二阶段的守护进程与接管 |
-| 按记录的动态资源和镜像 | 资源绑定在作业图上 | 资源类分桶加 pod 内的容器 |
+| 异构 TM | 原生 K8s 下同一集群的 TM 规格相同，文档只把异构 TM 列为未来方向 **[文档]** | 每个资源类一个执行作业 |
+| 按 trial 创建 pod | Flink 先按 slot 需求申请 pod，再派发任务；pod 创建时不知道它要跑哪个 trial | 派发时修改沙箱容器的镜像；资源按资源类 |
+| JM 故障切换时保留运行中的 task | 不支持，全部重启 **[推断]** | 第二阶段的接管 |
 
 ## 13. 本地 PoC
 
@@ -642,9 +698,9 @@ examples/benchmark.yaml
 | 方面 | PoC | 生产环境 |
 |---|---|---|
 | Flink 集群 | 进程内的 MiniCluster | 原生 K8s 上的 Application 集群，JM HA |
-| TaskManager | 本机 JVM | Kata 微虚机 pod |
-| 容器运行时 | 本机的 Docker | TM pod 内的容器运行时 |
-| 资源记账 | 无，Docker 直接限额 | 细粒度 slot 资源 |
+| TaskManager | 本机 JVM，多个 slot | Kata 微虚机 pod，两个容器，一个 slot |
+| 沙箱 | 每个 trial 一个本机 Docker 容器 | pod 里的第二个容器，由 K8s 和 Kata 拉起 |
+| 资源限额 | Docker 直接限额 | pod template 里沙箱容器的资源 |
 | LLM 端点 | mock 容器 | 真实端点，经 LLM 网关 |
 | sink | 本地目录的 Lance 表 | 对象存储上的 Lance、Paimon 或 Iceberg |
 | 大文件 | sink 目录下的 `_artifacts/` | 对象存储 |
@@ -683,7 +739,7 @@ region 隔离的细节，来自 Flink 自己的日志：
 
 ### 13.4 PoC 没有覆盖的部分
 
-- 真实的 K8s、Kata、细粒度资源和 GPU。
+- 真实的 K8s、Kata、双容器 TM pod、runner 和 GPU。
 - TM 丢失和 JM 故障切换。
 - 网络隔离、凭据隔离、LLM 网关。
 - 真实的 agent（Claude Code、OpenHands 等）和真实的模型。
@@ -693,25 +749,25 @@ region 隔离的细节，来自 Flink 自己的日志：
 
 | 阶段 | 内容 | 完成标准 |
 |---|---|---|
-| M0 本地 PoC | 第 13 节 | 一份 YAML 跑出 Lance 表 |
-| M1 集群 MVP | 同一套代码部署到 K8s 上的 Flink，Kata TM 内运行容器；单个 CPU 资源类；对象存储上的 sink | 在真实集群上用一份 YAML 跑通一个 Harbor 数据集 |
-| M2 | 细粒度资源、多资源类和 GPU、LLM 网关、网络隔离、镜像亲和、并发组、边跑边采集、真实 agent | 500 并发下杀掉任意一个 TM，只有该 TM 上的 trial 重跑 |
-| M3 | 守护进程与接管、租户配额、Paimon 和 Iceberg sink | JM 故障切换后没有 trial 重跑 |
+| M0 本地 PoC | 第 13 节 | 一份 YAML 跑出 Lance 表（已完成） |
+| M1 集群 MVP | 同一套代码部署到 K8s 上的 Flink：双容器 TM pod、runner、调度器设置镜像；单个 CPU 资源类；对象存储上的 sink | 在真实集群上用一份 YAML 跑通一个 Harbor 数据集 |
+| M2 | 多资源类和 GPU、LLM 网关、网络隔离、镜像预构建、并发组、边跑边采集、真实 agent | 500 并发下删掉任意一个 TM pod，只有它的那个 trial 重跑 |
+| M3 | task 重启后接管沙箱、租户配额、Paimon 和 Iceberg sink | JM 故障切换后没有 trial 重跑 |
 
 ## 15. 待确认事项
 
 ### 15.1 需要容器团队确认
 
-TM 已经基于 Kata，但在 Kata pod 内再运行容器是新的用法。M1 之前需要确认：
+TM 已经基于 Kata。新的用法是在 TM pod 里放第二个容器，并在 pod 运行期间修改它的镜像。M1 之前需要确认：
 
 | # | 问题 | 影响 |
 |---|---|---|
-| 1 | Kata pod 内是否允许运行容器运行时（需要虚机内的特权或等效能力） | 决定方案能否直接落地 |
-| 2 | 虚机内核是否支持 overlayfs、cgroup v2 和 netfilter | 镜像分层、资源限额、网络策略 |
-| 3 | 镜像层缓存放在哪种卷上 | 共享文件系统上通常不能直接做 overlayfs **[推断]**，需要虚机内的块设备 |
-| 4 | 单个 Kata pod 的 CPU 和内存上限 | 决定每个 TM 能放几个 slot |
-| 5 | GPU 能否透传进 Kata 微虚机，再进入 pod 内的容器 | 只影响 GPU 资源类 |
-| 6 | pod 访问镜像仓库和模型端点的网络路径 | 镜像拉取速度、出口策略 |
+| 1 | 修改运行中 pod 的容器镜像后，Kata 下那个容器是否会用新镜像重启 | 决定双容器形态能否直接落地；不成立就改用独立沙箱 pod |
+| 2 | 集群的准入策略是否允许 Flink 的 JobManager 修改它创建的 pod | 同上 |
+| 3 | 单个 Kata pod 的固定开销（虚机内存、启动时间）和规格上限 | 每个并发 trial 一个 pod，开销直接乘以并发数 |
+| 4 | GPU 能否透传进 Kata 微虚机 | 只影响 GPU 资源类 |
+| 5 | pod 内能否由 init 容器设置按用户区分的防火墙规则 | 沙箱容器与 TM 容器之间的网络隔离 |
+| 6 | pod 访问镜像仓库和模型端点的网络路径，NetworkPolicy 是否可用 | 镜像拉取速度、出口策略 |
 
 ### 15.2 其他
 
@@ -719,10 +775,11 @@ TM 已经基于 Kata，但在 Kata pod 内再运行容器是新的用法。M1 �
 |---|---|---|
 | 1 | 生产环境的 sink 用 Lance、Paimon 还是 Iceberg | Lance（拓扑最简单） |
 | 2 | 目标规模：并发 trial 数、单次 run 的 trial 总数、单个 trial 的时长分布 | 并发 500，单 trial 10 分钟到 2 小时 |
-| 3 | 首批支持哪些 agent | 待定 |
-| 4 | 是否部署 LLM 网关 | 部署 |
+| 3 | 是否有多容器 task，或者要求每个 trial 使用全新的虚机 | 没有。有的话需要独立沙箱 pod（9.10） |
+| 4 | 首批支持哪些 agent | 待定 |
+| 5 | 是否部署 LLM 网关 | 部署 |
 
-目标规模决定第二阶段（接管）的优先级：并发越高、trial 越长，全局重启的损失越大。
+目标规模同时决定两件事：每个并发 trial 一个 TM 的总开销，以及第二阶段（接管）的优先级。并发越高、trial 越长，全局重启的损失越大。
 
 ## 16. 未验证假设与依据
 
@@ -730,15 +787,20 @@ TM 已经基于 Kata，但在 Kata pod 内再运行容器是新的用法。M1 �
 
 | # | 假设 | 不成立时的后果 |
 |---|---|---|
-| H1 | 把沙箱内存声明为 slot 的 task off-heap 内存后，这部分内存确实能被 pod 内的容器使用，且 TM 不会因此被误杀 | 改用独立的记账方式，TM 规格需要手工计算 |
-| H2 | Kata TM pod 内可以运行容器运行时（15.1 的第 1 到 3 项） | 沙箱需要改为外部服务，问题 3、4、5 不解决 |
-| H3 | 细粒度资源管理在数百到数千个 slot 的规模下工作正常（它仍是 MVP 特性） | 退回粗粒度 slot，每个资源类一个集群 |
+| H1 | 修改运行中 pod 的沙箱容器镜像后，kubelet 会用新镜像重启它。在 Kata 运行时和 Flink TM pod 的重启策略下都成立 | 改用独立沙箱 pod（9.10） |
+| H2 | 每个并发 trial 一个 TM 的开销可以接受：每个 pod 的 JVM 内存，以及 JobManager 管理数百到数千个 TM 的能力 | 改用独立沙箱 pod，由少量 TM 驱动 |
+| H3 | 沙箱容器与 TM 容器共享网络命名空间的风险，可以用双向 TLS 或 pod 内的防火墙规则消除 | 同上 |
 | H4 | Lance 的并发提交在对象存储上、数百个 committer 的规模下仍然可行 | 改用带缓冲层的两作业拓扑 |
 
-另外有两处来自对 Flink 机制的了解、没有对照文档核实：JM 故障切换会重启流作业的全部 task；Paimon 和 Iceberg 的 sink 都有并行度为 1 的 committer。
+v0.2 的两个假设不再适用：用 task off-heap 内存给沙箱记账，以及细粒度资源管理在大规模下是否可靠。
+
+另外有三处来自对机制的了解、没有对照文档核实：JM 故障切换会重启流作业的全部 task；Paimon 和 Iceberg 的 sink 都有并行度为 1 的 committer；Flink 创建的 TM pod 使用什么重启策略。
 
 ### 16.2 依据
 
 - Harbor：[task 配置](https://docs.harborframework.com/tasks/configuration.md)、[verifier](https://docs.harborframework.com/tasks/verifier.md)、[自定义环境](https://docs.harborframework.com/sandboxes/custom-sandboxes.md)、[自定义 agent](https://docs.harborframework.com/agents/custom-agents.md)、[多容器 task](https://docs.harborframework.com/tasks/multi-container.md)、[ATIF RFC](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
-- Flink 2.3：[细粒度资源管理](https://nightlies.apache.org/flink/flink-docs-stable/docs/deployment/finegrained_resource/)、[外部资源](https://nightlies.apache.org/flink/flink-docs-stable/docs/deployment/advanced/external_resources/)、[故障恢复](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/state/task_failure_recovery/)、[原生 K8s](https://nightlies.apache.org/flink/flink-docs-stable/docs/deployment/resource-providers/native_kubernetes/)
+- Flink 2.3：[细粒度资源管理](https://nightlies.apache.org/flink/flink-docs-stable/docs/deployment/finegrained_resource/)、[故障恢复](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/state/task_failure_recovery/)、[原生 K8s](https://nightlies.apache.org/flink/flink-docs-stable/docs/deployment/resource-providers/native_kubernetes/)、[pod template](https://nightlies.apache.org/flink/flink-kubernetes-operator-docs-main/docs/custom-resource/pod-template)
+- Kubernetes：[pod 的哪些字段可以修改](https://kubernetes.io/docs/concepts/workloads/pods/)、[kubelet 的容器哈希只包含镜像等字段（PR 124220）](https://github.com/kubernetes/kubernetes/pull/124220)
+- Kata：[一个 pod 一个虚机](https://www.redhat.com/en/blog/comparing-red-hat-openshift-sandboxed-containers-bare-metal-and-peer-pods-deployments)、[虚机内的 agent 启动 pod 的容器](https://learn.microsoft.com/azure/aks/concepts-pod-sandboxing)
 - Lance：Java SDK `org.lance:lance-core:15.0.0`，API 以 jar 内的类签名为准
+

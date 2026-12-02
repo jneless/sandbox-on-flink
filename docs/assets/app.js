@@ -56,7 +56,6 @@
   // ---------------------------------------------------------------- chrome
   function renderChrome() {
     document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
-    document.title = state.lang === "zh" ? "sandbox-on-flink · 架构讲解" : "sandbox-on-flink · Architecture";
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = t(C.ui[el.dataset.i18n]);
     });
@@ -387,11 +386,8 @@
   function renderFaults() {
     const F = C.faults;
     const sc = F.scenarios[state.fault];
-    // Chains 1 and 2 share TaskManager A; chain 3 runs on TaskManager B.
-    const tms = [
-      { name: F.tmNames[0], chains: [0, 1] },
-      { name: F.tmNames[1], chains: [2] },
-    ];
+    // One slot per TaskManager: every chain runs in a pod of its own.
+    const tms = F.podNames.map((name, i) => ({ name, chains: [i], lost: sc.lostPod === i }));
     const chain = (i) => `
       <div class="chain ${sc.chains[i]}">
         <span class="chain-name">${esc(t(F.chainWord))} ${i + 1}</span>
@@ -418,10 +414,9 @@
         <div class="card fault-panel" aria-live="polite">
           <div class="chains">
             ${tms
-              .map((tm) => {
-                const lost = tm.chains.every((i) => sc.chains[i] === "restart") && state.fault === 2;
-                return `<div class="tm${lost ? " lost" : ""}"><div class="tm-name">${esc(t(tm.name))}</div>${tm.chains.map(chain).join("")}</div>`;
-              })
+              .map(
+                (tm) => `<div class="tm${tm.lost ? " lost" : ""}"><div class="tm-name">${esc(t(tm.name))}</div>${tm.chains.map(chain).join("")}</div>`
+              )
               .join("")}
           </div>
           <div class="fault-facts">

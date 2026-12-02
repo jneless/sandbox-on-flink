@@ -14,13 +14,13 @@
     "status.partial": L("Partly verified", "部分验证"),
     "status.design": L("Design only", "仅设计"),
     "footer": L(
-      "sandbox-on-flink: design v0.2 and a local MVP. The numbers on this page come from runs on 2026-12-03.",
-      "sandbox-on-flink：设计 v0.2 与本地 MVP。页面上的数字来自 2026-12-03 的运行。"
+      "sandbox-on-flink: design v0.3 and a local MVP. The numbers on this page come from runs on 2026-12-03.",
+      "sandbox-on-flink：设计 v0.3 与本地 MVP。页面上的数字来自 2026-12-03 的运行。"
     ),
   };
 
   const hero = {
-    kicker: L("Design v0.2 · local MVP verified on 2026-12-03", "设计 v0.2 · 本地 MVP 于 2026-12-03 验证"),
+    kicker: L("Design v0.3 · local MVP verified on 2026-12-03", "设计 v0.3 · 本地 MVP 于 2026-12-03 验证"),
     title: L("Agent benchmarks on Flink, behind one YAML", "一份 YAML，在 Flink 上运行 agent 评测"),
     lead: L(
       "sandbox-on-flink runs agent benchmark trials as an Apache Flink job and writes their trajectories straight into lake tables. Users describe what to evaluate and where the trajectories go. Scheduling, containers and collection stay inside the Flink platform.",
@@ -106,25 +106,25 @@ pipeline:
       {
         problem: L("GPUs for task environments have to be managed by hand on Kubernetes.", "任务环境需要的 GPU 要用户自己用 K8s 管理。"),
         answer: L(
-          "Flink's external-resource framework requests GPUs from Kubernetes for each resource class.",
-          "Flink 的外部资源框架按资源类向 K8s 申请 GPU。"
+          "GPUs are declared on the sandbox container in each resource class's pod template and assigned by Kubernetes.",
+          "GPU 写在资源类的 pod template 里的沙箱容器上，由 K8s 分配。"
         ),
         status: "design",
       },
       {
         problem: L("Sandboxes need a separate scheduling service that few teams can operate.", "沙箱依赖外部调度服务，企业往往没有能力运维。"),
         answer: L(
-          "Trial containers run inside the TaskManager pod, which is already a Kata microVM. Kubernetes only ever sees Flink pods.",
-          "trial 容器运行在 TaskManager pod 内部，而这个 pod 本身已是 Kata 微虚机。K8s 只看到 Flink 的 pod。"
+          "Kubernetes starts each sandbox as the second container of a TaskManager pod, and the pod is a Kata microVM. Kubernetes only ever sees Flink pods.",
+          "K8s 把每个沙箱作为 TaskManager pod 的第二个容器拉起，而这个 pod 是一个 Kata 微虚机。K8s 只看到 Flink 的 pod。"
         ),
         status: "partial",
-        note: L("Verified with local Docker; Kata was not exercised.", "用本机 Docker 验证；Kata 没有覆盖。"),
+        note: L("The MVP uses local Docker instead; the two-container pod and Kata were not exercised.", "MVP 用本机 Docker 代替；双容器 pod 和 Kata 没有覆盖。"),
       },
       {
         problem: L("Every sandbox depends on a storage service someone has to run.", "每个沙箱依赖自行管理的存储服务。"),
         answer: L(
-          "A sandbox works on the TaskManager's local scratch disk. Its logs are taken out when the trial ends and the sandbox is destroyed.",
-          "沙箱使用 TaskManager 的本地临时盘。trial 结束时取出日志，随即销毁沙箱。"
+          "A sandbox works on scratch storage that belongs to its pod. Its logs are collected when the trial ends and the sandbox is discarded.",
+          "沙箱使用所在 pod 的临时存储。trial 结束时收走日志，随即丢弃沙箱。"
         ),
         status: "verified",
       },
@@ -160,7 +160,7 @@ pipeline:
         groups: [
           { name: L("Entry", "接入"), items: ["service", "composer", "platformConfig"] },
           { name: L("Scheduling · JobManager", "调度 · JobManager"), items: ["enumerator"] },
-          { name: L("Execution · TaskManager slot", "执行 · TaskManager slot"), items: ["reader", "driver", "agent", "runtime"] },
+          { name: L("Execution · TaskManager pod, one slot", "执行 · TaskManager pod（一个 slot）"), items: ["reader", "driver", "agent", "runtime", "sandbox"] },
           { name: L("Data", "数据"), items: ["sink"] },
         ],
       },
@@ -242,7 +242,7 @@ pipeline:
           L("Creates missing tables at the sink once, before any writer starts.", "在任何 writer 启动之前，一次性创建 sink 位置缺少的表。"),
         ],
         poc: L("`compile/Composer.java`, `task/TaskLoader.java`. One resource class.", "`compile/Composer.java`、`task/TaskLoader.java`。只有一个资源类。"),
-        prod: L("Also sorts tasks into resource classes and emits one job per TaskManager shape.", "还会把 task 归入资源类，并为每种 TaskManager 规格生成一个作业。"),
+        prod: L("Also sorts tasks into resource classes and emits one job per class, each with its own pod template.", "还会把 task 归入资源类，每个资源类生成一个作业，各有自己的 pod template。"),
       },
       platformConfig: {
         name: L("platform.yaml", "platform.yaml"),
@@ -252,7 +252,7 @@ pipeline:
           L("A task that asks for more than the cap runs at the cap.", "task 声明的资源超过上限时，按上限执行。"),
         ],
         poc: L("`conf/platform.yaml`, loaded by `spec/PlatformConfig.java`.", "`conf/platform.yaml`，由 `spec/PlatformConfig.java` 加载。"),
-        prod: L("Adds resource classes, the Kata pod template, egress policy, the LLM gateway and tenant quotas.", "增加资源类、Kata pod template、出口策略、LLM 网关和租户配额。"),
+        prod: L("Adds one two-container pod template per resource class, with the Kata RuntimeClass, plus egress policy, the LLM gateway and tenant quotas.", "增加每个资源类一份双容器的 pod template（带 Kata RuntimeClass），以及出口策略、LLM 网关和租户配额。"),
       },
       enumerator: {
         name: L("TrialEnumerator", "TrialEnumerator"),
@@ -264,18 +264,18 @@ pipeline:
           L("The run ends when the queue is empty and every reader is idle. The queue is part of every checkpoint.", "队列为空且所有 reader 空闲时结束。队列随每次 checkpoint 持久化。"),
         ],
         poc: L("`source/TrialEnumerator.java`. No concurrency groups or image affinity.", "`source/TrialEnumerator.java`。没有并发组和镜像亲和。"),
-        prod: L("Adds concurrency groups per model endpoint and prefers readers that already cache the task image.", "增加按模型端点的并发组，并优先派给已缓存镜像的 reader。"),
+        prod: L("Also sets the sandbox image on the reader's pod when it hands out a trial, and adds concurrency groups per model endpoint.", "派发 trial 时还负责把 reader 所在 pod 的沙箱镜像改成 trial 的镜像，并增加按模型端点的并发组。"),
       },
       reader: {
         name: L("TrialReader", "TrialReader"),
         role: L("Runs trials in a TaskManager slot, one at a time, and emits their output as Flink records.", "在 TaskManager 的 slot 里逐个运行 trial，并把产出作为 Flink 记录发出。"),
         points: [
-          L("One slot holds one sandbox, so the slot's resources are the sandbox's budget.", "一个 slot 只放一个沙箱，slot 的资源就是沙箱的预算。"),
+          L("One TaskManager has one slot and one sandbox, so slot, pod and sandbox line up one to one.", "一个 TaskManager 只有一个 slot 和一个沙箱，slot、pod、沙箱一一对应。"),
           L("The trial runs on a worker thread; the task thread only forwards records.", "trial 在工作线程里运行，task 线程只负责转发记录。"),
           L("A trial counts as done only after its result record went downstream. A checkpoint therefore holds either the split or the trial's complete output.", "结果记录发往下游之后 trial 才算完成。所以一次 checkpoint 要么包含这个 split，要么包含它的全部输出。"),
         ],
         poc: L("`source/TrialReader.java`.", "`source/TrialReader.java`。"),
-        prod: L("The same code in a slot of a Kata TaskManager pod.", "同一份代码，运行在 Kata TaskManager pod 的 slot 里。"),
+        prod: L("The same code in the TaskManager container of a two-container pod.", "同一份代码，运行在双容器 pod 的 TaskManager 容器里。"),
       },
       driver: {
         name: L("Trial driver", "Trial driver"),
@@ -300,14 +300,35 @@ pipeline:
       },
       runtime: {
         name: L("Sandbox runtime", "沙箱运行时"),
-        role: L("Starts, operates and removes trial containers on behalf of the driver.", "替 driver 启动、操作和销毁 trial 容器。"),
+        role: L("Prepares, operates and discards the sandbox on behalf of the driver.", "替 driver 准备、操作和丢弃沙箱。"),
         points: [
           L("A seven-method interface: ensure image, start, exec, copy in, copy out, remove, remove by label.", "七个方法的接口：准备镜像、启动、执行、拷入、拷出、销毁、按标签清理。"),
           L("CPU and memory limits are enforced by the container runtime; timeouts run inside the container.", "CPU 和内存限额由容器运行时强制执行；超时在容器内部执行。"),
           L("Task images are pulled, or built once per content hash of the task's `environment/` directory.", "task 镜像直接拉取，或按 `environment/` 目录的内容哈希只构建一次。"),
         ],
         poc: L("`sandbox/DockerSandboxRuntime.java`, driving the local Docker CLI. No network isolation.", "`sandbox/DockerSandboxRuntime.java`，通过 docker 命令行操作本机 Docker。没有网络隔离。"),
-        prod: L("The same calls against the container runtime inside the Kata TaskManager pod.", "对着 Kata TaskManager pod 内的容器运行时做同样的调用。"),
+        prod: L(
+          "The same interface backed by the pod's sandbox container: the image is set on the pod, commands go through a small runner, and files go through a shared volume.",
+          "同一个接口，背后是 pod 里的沙箱容器：镜像设置在 pod 上，命令通过一个小的 runner 程序执行，文件通过共享卷传递。"
+        ),
+      },
+      sandbox: {
+        name: L("Sandbox container", "沙箱容器"),
+        role: L(
+          "The second container of the TaskManager pod. It runs the task image and everything untrusted: the agent and the tests.",
+          "TaskManager pod 里的第二个容器。它运行 task 的镜像，以及所有不可信的东西：agent 和测试。"
+        ),
+        points: [
+          L("Kubernetes and Kata start it as part of the pod, so the TaskManager needs no container runtime of its own.", "它由 K8s 和 Kata 作为 pod 的一部分拉起，TaskManager 自己不需要容器运行时。"),
+          L("Every trial gets a fresh container: the scheduler sets the trial's image on the pod and the kubelet restarts this container with it. The pod and the TaskManager JVM are reused.", "每个 trial 得到一个全新的容器：调度器把 trial 的镜像设置到 pod 上，kubelet 用它重启这个容器。pod 和 TaskManager 的 JVM 复用。"),
+          L("Its entry point is a small runner, copied in by an init container, that executes commands for the TaskManager container over a socket on a shared volume.", "它的入口是一个小的 runner 程序，由 init 容器拷入，通过共享卷上的 socket 替 TaskManager 容器执行命令。"),
+          L("It holds no credentials. The TaskManager container supervises it: lifecycle, timeouts, collecting and committing results.", "它不持有任何凭据。TaskManager 容器负责监督它：生命周期、超时、采集和提交结果。"),
+        ],
+        poc: L("One Docker container per trial, started by the Docker runtime.", "每个 trial 一个 Docker 容器，由 Docker 运行时启动。"),
+        prod: L(
+          "As described above. It still has to be confirmed on the cluster that an image change restarts the container under Kata.",
+          "如上所述。还需要在集群上确认：Kata 下修改镜像会重启这个容器。"
+        ),
       },
       sink: {
         name: L("Sink", "Sink"),
@@ -324,9 +345,9 @@ pipeline:
         name: L("Kubernetes + Kata", "Kubernetes + Kata"),
         role: L("Hosts the Flink pods. Operated by the container team.", "承载 Flink 的 pod。由容器团队运维。"),
         points: [
-          L("The TaskManager pod is a Kata microVM. Trial containers run inside it, so the boundary to the host node is a VM.", "TaskManager pod 是 Kata 微虚机。trial 容器在它内部运行，对宿主节点的边界是虚机。"),
+          L("Each TaskManager pod is a Kata microVM with two containers: the TaskManager and the sandbox. Trials are separated from each other and from the host node by a VM.", "每个 TaskManager pod 是一个 Kata 微虚机，里面有两个容器：TaskManager 和沙箱。trial 之间、trial 与宿主节点之间都是虚机边界。"),
           L("Flink requests and releases TaskManager pods as the run needs them.", "Flink 按运行的需要申请和释放 TaskManager pod。"),
-          L("Running a container runtime inside a Kata pod is the main item to confirm with the container team.", "在 Kata pod 内运行容器运行时，是最需要和容器团队确认的一项。"),
+          L("The main item to confirm with the container team: under Kata, changing the image of a container in a running pod restarts that container.", "最需要和容器团队确认的一项：Kata 下修改运行中 pod 的容器镜像，会重启那个容器。"),
         ],
         poc: L("Not present. The TaskManager is a local JVM and containers run on local Docker.", "没有。TaskManager 是本机 JVM，容器运行在本机 Docker 上。"),
         prod: L("An existing cluster with Kata-based TaskManagers.", "现有集群，TaskManager 已基于 Kata。"),
@@ -336,10 +357,10 @@ pipeline:
         role: L("Serves task images to the sandbox runtime.", "向沙箱运行时提供 task 镜像。"),
         points: [
           L("A task either names a prebuilt image or ships a Dockerfile.", "task 要么指定预构建镜像，要么自带 Dockerfile。"),
-          L("Each TaskManager keeps a local image cache.", "每个 TaskManager 有本地镜像缓存。"),
+          L("Images are pulled by the node's container runtime and cached per node.", "镜像由节点的容器运行时拉取，按节点缓存。"),
         ],
         poc: L("Docker Hub for `python:3.12-slim`; Dockerfile tasks are built locally.", "从 Docker Hub 拉取 `python:3.12-slim`；Dockerfile 的 task 在本地构建。"),
-        prod: L("An internal registry and mirror; images are prebuilt instead of built on TaskManagers.", "内部镜像仓库和镜像站；镜像预先构建，不在 TaskManager 上构建。"),
+        prod: L("An internal registry and mirror. Images must be prebuilt: a pod has no way to build one.", "内部镜像仓库和镜像站。镜像必须预先构建：pod 内没有构建能力。"),
       },
       llm: {
         name: L("LLM endpoint", "LLM 端点"),
@@ -372,7 +393,7 @@ pipeline:
     },
     boxes: {
       jm: L("JobManager", "JobManager"),
-      tm: L("TaskManager slot (a Kata pod in production)", "TaskManager slot（生产环境是 Kata pod）"),
+      tm: L("TaskManager pod · one slot · Kata microVM", "TaskManager pod · 一个 slot · Kata 微虚机"),
     },
     nodes: {
       yaml: { title: L("benchmark.yaml", "benchmark.yaml"), sub: L("tasks · agents · sink", "task · agent · sink") },
@@ -380,10 +401,10 @@ pipeline:
       service: { title: L("YAML service", "YAML 服务"), sub: L("validate · submit", "校验 · 提交") },
       compiler: { title: L("Composer", "编译器"), sub: L("+ platform.yaml", "+ platform.yaml") },
       enumerator: { title: L("TrialEnumerator", "TrialEnumerator"), sub: L("queue · retries", "队列 · 重试") },
-      reader: { title: L("TrialReader", "TrialReader"), sub: L("one trial per slot", "每个 slot 一个 trial") },
+      reader: { title: L("TrialReader", "TrialReader"), sub: L("one trial at a time", "同时一个 trial") },
       sink: { title: L("Sink", "Sink"), sub: L("writer → committer", "writer → committer") },
       driver: { title: L("Trial driver", "Trial driver"), sub: L("trial lifecycle", "trial 生命周期") },
-      sandbox: { title: L("Sandbox container", "沙箱容器"), sub: L("agent, then verifier", "先 agent，后 verifier") },
+      sandbox: { title: L("Sandbox container", "沙箱容器"), sub: L("task image · agent, verifier", "task 镜像 · agent、verifier") },
       registry: { title: L("Image registry", "镜像仓库"), sub: null },
       llm: { title: L("LLM endpoint", "LLM 端点"), sub: null },
       k8s: { title: L("Kubernetes + Kata", "Kubernetes + Kata"), sub: L("container team", "容器团队") },
@@ -513,7 +534,7 @@ HTTP 503
           L("The job has three parallel chains. In each chain the source, the sink writer and the sink committer are fused into one task.", "作业有三条并行链。每条链里，source、sink writer 和 sink committer 被合并成一个 task。"),
           L("The chains are connected by forward edges only, so each chain is its own failover region: a failure in one does not restart the others.", "链与链之间只有 forward 连接，所以每条链是独立的 failover region：一条链失败不会重启其他链。"),
           L("The job runs in streaming mode with a bounded source, so results are committed at every checkpoint and not only at the end.", "作业以流模式运行，source 是有界的，所以结果在每次 checkpoint 时提交，而不是只在结束时提交。"),
-          L("In production Flink asks Kubernetes for Kata TaskManager pods as needed. The MVP runs an embedded MiniCluster.", "生产环境中 Flink 按需向 K8s 申请 Kata TaskManager pod。MVP 运行在进程内的 MiniCluster 上。"),
+          L("In production Flink asks Kubernetes for one TaskManager pod per slot. Each pod is a Kata microVM with a TaskManager container and a sandbox container. The MVP runs an embedded MiniCluster.", "生产环境中 Flink 为每个 slot 向 K8s 申请一个 TaskManager pod。每个 pod 是一个 Kata 微虚机，包含 TaskManager 容器和沙箱容器。MVP 运行在进程内的 MiniCluster 上。"),
         ],
         sample: {
           label: L("Flink's own log at job start", "作业启动时 Flink 自己的日志"),
@@ -540,6 +561,7 @@ TrialEnumerator - Trial scheduler started: 9 trials queued, max retries 1`,
           L("Each reader sends a split request when it has nothing to do. The scheduler takes the next trial from its queue and assigns it to that reader.", "每个 reader 没事做时发出 split 请求。调度器从队列里取出下一个 trial 派给它。"),
           L("A reader holds one trial at a time, so three trials run concurrently here.", "一个 reader 同时只持有一个 trial，所以这里同时运行三个 trial。"),
           L("Because assignment is pull-based, a reader stuck on a long trial does not hold up trials that could run elsewhere.", "因为是按需派发，被长 trial 占住的 reader 不会耽误可以在别处运行的 trial。"),
+          L("In production the scheduler also sets the sandbox image on that reader's pod at this moment, because a pod is created before anyone knows which trial it will run.", "生产环境中，调度器在这一刻还会把那个 reader 所在 pod 的沙箱镜像设置好，因为 pod 创建时还不知道它要运行哪个 trial。"),
         ],
         sample: {
           label: L("Scheduler log of the Desktop run", "桌面那次运行的调度器日志"),
@@ -558,17 +580,17 @@ TrialEnumerator - Trial scheduler started: 9 trials queued, max retries 1`,
         id: "sandbox",
         layer: "platform",
         title: L("Start the sandbox", "启动沙箱"),
-        summary: L("The driver prepares the task image and starts a container with the trial's resource budget.", "driver 准备 task 镜像，并按 trial 的资源预算启动容器。"),
+        summary: L("A fresh container with the task's image and the trial's resource budget becomes the sandbox.", "一个带有 task 镜像和 trial 资源预算的全新容器成为沙箱。"),
         nodes: ["reader", "driver", "sandbox", "registry"],
         edges: ["reader-driver", "driver-sandbox", "registry-sandbox"],
         what: [
-          L("The driver first removes any container left behind by an interrupted execution of the same trial.", "driver 先清理同一个 trial 被打断的执行留下的容器。"),
-          L("A task with `docker_image` is pulled. A task with only a Dockerfile is built once and tagged with the content hash of its `environment/` directory.", "声明了 `docker_image` 的 task 直接拉取。只有 Dockerfile 的 task 只构建一次，标签是 `environment/` 目录的内容哈希。"),
-          L("The container starts with the CPU and memory limits of the trial and joins the platform's network.", "容器按 trial 的 CPU 和内存限额启动，并加入平台指定的网络。"),
+          L("In the MVP the driver removes any container left by an interrupted execution, pulls the image or builds it once per content hash of `environment/`, and starts a Docker container with the trial's CPU and memory limits.", "MVP 里，driver 先清理被打断的执行留下的容器，拉取镜像或按 `environment/` 的内容哈希只构建一次，再按 trial 的 CPU 和内存限额启动一个 Docker 容器。"),
+          L("In production nothing is started by hand: the sandbox is the second container of the TaskManager pod. The kubelet restarts it with the trial's image, which gives a clean file system, and Kubernetes enforces the limits from the pod template.", "生产环境中不需要手动启动任何东西：沙箱是 TaskManager pod 里的第二个容器。kubelet 用 trial 的镜像重启它，得到干净的文件系统，K8s 按 pod template 执行限额。"),
+          L("The reader then reaches the sandbox through a small runner inside it, over a socket on a shared volume.", "之后 reader 通过沙箱里的一个小 runner 程序和它通信，走共享卷上的 socket。"),
           L("Each phase emits an event record, so data flows out while the trial is still running.", "每进入一个阶段发出一条事件记录，所以 trial 运行期间就有数据流出。"),
         ],
         sample: {
-          label: L("Commands the Docker runtime issues for one trial", "Docker 运行时为一个 trial 发出的命令"),
+          label: L("Commands the MVP's Docker runtime issues for one trial", "MVP 的 Docker 运行时为一个 trial 发出的命令"),
           code: `docker ps -aq --filter label=sof.trial=<run>/<trial>     # leftovers of an interrupted execution
 
 docker build -q -t sof-task/fix-script:6c33f79357fd examples/tasks/fix-script/environment
@@ -642,9 +664,9 @@ fi
         nodes: ["sandbox", "driver", "reader"],
         edges: ["driver-sandbox", "reader-driver"],
         what: [
-          L("`/logs` is copied out of the container: the ATIF trajectory, the verifier output and the reward.", "从容器里取出 `/logs`：ATIF 轨迹、verifier 输出和 reward。"),
+          L("`/logs` is taken out of the sandbox: the ATIF trajectory, the verifier output and the reward. In production it is a shared volume that the reader reads directly.", "从沙箱里取出 `/logs`：ATIF 轨迹、verifier 输出和 reward。生产环境中它是共享卷，reader 直接读取。"),
           L("Every ATIF step becomes one step record. The trial result becomes one result record that also carries the full ATIF document.", "每个 ATIF step 变成一条 step 记录。trial 结果变成一条 result 记录，其中包含完整的 ATIF 文档。"),
-          L("The container is removed whatever the outcome.", "无论结果如何，容器都会被销毁。"),
+          L("The sandbox is discarded whatever the outcome.", "无论结果如何，沙箱都会被丢弃。"),
           L("The result record is always the last record of an execution.", "result 记录一定是一次执行的最后一条记录。"),
         ],
         sample: {
@@ -757,7 +779,7 @@ GET /v1/runs/<run_id>
       restart: L("restarts, its trial reruns", "重启，trial 重跑"),
       data: L("trial recorded as a result", "trial 记为一条结果"),
     },
-    tmNames: [L("TaskManager A", "TaskManager A"), L("TaskManager B", "TaskManager B")],
+    podNames: [L("TaskManager pod 1", "TaskManager pod 1"), L("TaskManager pod 2", "TaskManager pod 2"), L("TaskManager pod 3", "TaskManager pod 3")],
     chainWord: L("chain", "链"),
     note: L(
       "In every case the data stays correct. What is lost is the time and tokens the interrupted trials had already spent. A planned second phase keeps sandboxes alive across task restarts and lets the restarted reader adopt them.",
@@ -789,13 +811,14 @@ GET /v1/runs/<run_id>
         ),
       },
       {
-        title: L("A TaskManager is lost", "一个 TaskManager 丢失"),
+        title: L("A TaskManager pod is lost", "一个 TaskManager pod 丢失"),
         sub: L("node drain, out of memory", "节点下线、内存不足"),
-        chains: ["restart", "restart", "run"],
-        flink: L("Restarts the chains that ran on it and requests a new TaskManager.", "重启运行在它上面的各条链，并申请新的 TaskManager。"),
-        impact: L("The trials on that TaskManager rerun; their sandboxes went down with it.", "该 TaskManager 上的 trial 重跑；它们的沙箱已随之消失。"),
+        chains: ["run", "restart", "run"],
+        lostPod: 1,
+        flink: L("Restarts the one chain that ran on it and requests a new pod.", "重启运行在它上面的那一条链，并申请新的 pod。"),
+        impact: L("One trial reruns; its sandbox went down with the pod. With one slot per TaskManager, a lost pod never costs more than one trial.", "一个 trial 重跑；它的沙箱已随 pod 消失。一个 TaskManager 只有一个 slot，所以丢一个 pod 最多损失一个 trial。"),
         status: "design",
-        evidence: L("Follows from the previous case. Not exercised: the MVP runs in one process.", "由上一种情况推出。没有验证：MVP 运行在单个进程里。"),
+        evidence: L("Follows from the previous case and from one slot per TaskManager. Not exercised: the MVP runs in one process.", "由上一种情况和“一个 TaskManager 一个 slot”推出。没有验证：MVP 运行在单个进程里。"),
       },
       {
         title: L("A job-wide failure", "全局性故障"),
@@ -928,7 +951,7 @@ GET /v1/runs/<run_id>
     ],
     notCoveredTitle: L("Not covered by the MVP", "MVP 没有覆盖的部分"),
     notCovered: [
-      L("Kubernetes, Kata, fine-grained slot resources and GPUs.", "Kubernetes、Kata、细粒度 slot 资源和 GPU。"),
+      L("Kubernetes, Kata, the two-container TaskManager pod and GPUs.", "Kubernetes、Kata、双容器 TaskManager pod 和 GPU。"),
       L("Loss of a TaskManager process and JobManager failover.", "TaskManager 进程丢失和 JobManager 故障切换。"),
       L("Network isolation, credential isolation and the LLM gateway.", "网络隔离、凭据隔离和 LLM 网关。"),
       L("Real agents and real models.", "真实的 agent 和真实的模型。"),
@@ -939,9 +962,9 @@ GET /v1/runs/<run_id>
     compareCols: [L("Aspect", "方面"), L("Local MVP", "本地 MVP"), L("Production", "生产环境")],
     compare: [
       [L("Flink cluster", "Flink 集群"), L("Embedded MiniCluster", "进程内的 MiniCluster"), L("Application cluster on Kubernetes with JobManager HA", "K8s 上的 Application 集群，JobManager 高可用")],
-      [L("TaskManager", "TaskManager"), L("A local JVM", "本机 JVM"), L("A Kata microVM pod", "Kata 微虚机 pod")],
-      [L("Container runtime", "容器运行时"), L("Local Docker", "本机 Docker"), L("The runtime inside the TaskManager pod", "TaskManager pod 内的容器运行时")],
-      [L("Resource accounting", "资源记账"), L("None; Docker enforces the limits", "无，由 Docker 直接限额"), L("Fine-grained slot resources", "细粒度 slot 资源")],
+      [L("TaskManager", "TaskManager"), L("A local JVM with several slots", "本机 JVM，多个 slot"), L("A Kata microVM pod with two containers and one slot", "Kata 微虚机 pod，两个容器，一个 slot")],
+      [L("Sandbox", "沙箱"), L("A local Docker container per trial", "每个 trial 一个本机 Docker 容器"), L("The pod's second container, started by Kubernetes and Kata", "pod 里的第二个容器，由 K8s 和 Kata 拉起")],
+      [L("Resource limits", "资源限额"), L("Docker enforces them", "由 Docker 直接限额"), L("Resources of the sandbox container in the pod template", "pod template 里沙箱容器的资源")],
       [L("LLM endpoint", "LLM 端点"), L("A mock container", "mock 容器"), L("Real endpoints behind an LLM gateway", "真实端点，经 LLM 网关")],
       [L("Sink", "Sink"), L("Lance tables in a local directory", "本地目录里的 Lance 表"), L("Lance, Paimon or Iceberg on object storage", "对象存储上的 Lance、Paimon 或 Iceberg")],
       [L("YAML service", "YAML 服务"), L("One process, runs kept in memory", "单进程，run 列表在内存里"), L("Stateless replicas behind the Kubernetes Operator", "无状态多副本，经 Kubernetes Operator 提交")],
@@ -999,39 +1022,39 @@ poc/mock-llm/stop.sh`,
         name: L("M1 · Cluster MVP", "M1 · 集群 MVP"),
         state: "todo",
         body: L(
-          "The same code on Flink on Kubernetes, with trial containers inside Kata TaskManagers, one CPU resource class and a sink on object storage.",
-          "同一套代码部署到 K8s 上的 Flink，trial 容器运行在 Kata TaskManager 内部，一个 CPU 资源类，sink 在对象存储上。"
+          "The same code on Flink on Kubernetes: two-container TaskManager pods on Kata, the runner, image setting by the scheduler, one CPU resource class and a sink on object storage.",
+          "同一套代码部署到 K8s 上的 Flink：基于 Kata 的双容器 TaskManager pod、runner、调度器设置镜像，一个 CPU 资源类，sink 在对象存储上。"
         ),
       },
       {
         name: L("M2 · Platform features", "M2 · 平台能力"),
         state: "todo",
         body: L(
-          "Fine-grained resources, GPU classes, the LLM gateway, network isolation, image affinity, concurrency groups and real agents.",
-          "细粒度资源、GPU 资源类、LLM 网关、网络隔离、镜像亲和、并发组和真实 agent。"
+          "More resource classes including GPU, the LLM gateway, network isolation, image prebuilding, concurrency groups and real agents.",
+          "更多资源类（含 GPU）、LLM 网关、网络隔离、镜像预构建、并发组和真实 agent。"
         ),
       },
       {
         name: L("M3 · Trials survive restarts", "M3 · trial 不随重启丢失"),
         state: "todo",
         body: L(
-          "A sandbox daemon and adoption by restarted readers, so that a JobManager failover does not rerun trials.",
-          "沙箱守护进程，以及重启后的 reader 接管沙箱，使 JobManager 切换不再导致 trial 重跑。"
+          "Restarted readers adopt sandboxes that are still running, so that a JobManager failover does not rerun trials.",
+          "重启后的 reader 接管仍在运行的沙箱，使 JobManager 切换不再导致 trial 重跑。"
         ),
       },
     ],
     questionsTitle: L("To confirm with the container team", "需要容器团队确认"),
     questionsIntro: L(
-      "TaskManagers already run on Kata. Running containers inside a Kata pod is the new part.",
-      "TaskManager 已经基于 Kata。在 Kata pod 内再运行容器，是新的用法。"
+      "TaskManagers already run on Kata. The new parts are a second container in the pod and changing its image while the pod runs.",
+      "TaskManager 已经基于 Kata。新的用法是在 pod 里放第二个容器，并在 pod 运行期间修改它的镜像。"
     ),
     questions: [
-      L("May a Kata pod run a container runtime, which needs privileges inside the VM?", "Kata pod 内是否允许运行容器运行时（需要虚机内的特权）？"),
-      L("Does the guest kernel support overlayfs, cgroup v2 and netfilter?", "虚机内核是否支持 overlayfs、cgroup v2 和 netfilter？"),
-      L("Which volume type should hold the image layer cache?", "镜像层缓存应该放在哪种卷上？"),
-      L("What are the CPU and memory limits of one Kata pod? They decide how many slots a TaskManager can hold.", "单个 Kata pod 的 CPU 和内存上限是多少？它决定一个 TaskManager 能放几个 slot。"),
-      L("Can a GPU be passed into the Kata microVM and on into a container inside it?", "GPU 能否透传进 Kata 微虚机，再进入其中的容器？"),
-      L("How do pods reach the image registry and the model endpoints?", "pod 通过什么网络路径访问镜像仓库和模型端点？"),
+      L("Under Kata, does changing the image of a container in a running pod restart that container with the new image?", "Kata 下修改运行中 pod 的容器镜像后，那个容器是否会用新镜像重启？"),
+      L("Does the cluster's admission policy let Flink's JobManager modify the pods it created?", "集群的准入策略是否允许 Flink 的 JobManager 修改它创建的 pod？"),
+      L("What is the fixed overhead of one Kata pod (VM memory, start-up time) and its size limit? There is one pod per concurrent trial.", "单个 Kata pod 的固定开销（虚机内存、启动时间）和规格上限是多少？每个并发 trial 一个 pod。"),
+      L("Can a GPU be passed into the Kata microVM?", "GPU 能否透传进 Kata 微虚机？"),
+      L("May an init container set per-user firewall rules inside the pod, to keep the sandbox away from the TaskManager's ports?", "pod 内能否由 init 容器设置按用户区分的防火墙规则，让沙箱访问不到 TaskManager 的端口？"),
+      L("How do pods reach the image registry and the model endpoints, and is NetworkPolicy available?", "pod 通过什么网络路径访问镜像仓库和模型端点，NetworkPolicy 是否可用？"),
     ],
     docLink: L("Read the full design document", "阅读完整的设计文档"),
   };
