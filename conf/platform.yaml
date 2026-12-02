@@ -1,5 +1,5 @@
 # 平台方配置，用户看不到这个文件。
-# 容器运行时、资源上限、Flink 参数都在这里。生产环境中 runtime 指向 Kata TaskManager pod 内的容器运行时。
+# 沙箱的提供方式、资源上限、Flink 参数都在这里。PoC 用本机 Docker；集群上沙箱是 TaskManager pod 里的第二个容器。
 
 sandbox:
   runtime: docker

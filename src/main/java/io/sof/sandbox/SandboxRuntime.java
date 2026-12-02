@@ -7,9 +7,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The container runtime a TaskManager uses to host trial sandboxes. This is a platform-side
- * extension point: the PoC ships a Docker implementation, production runs the same calls against
- * the runtime inside the Kata-based TaskManager pod.
+ * How a TaskManager gets, operates and discards the sandbox of a trial. This is a platform-side
+ * extension point. The PoC ships a Docker implementation. On a cluster the sandbox is the second
+ * container of the TaskManager pod, started by Kubernetes: there "start" means waiting for that
+ * container to come up with the trial's image, and "exec" goes through a small runner inside it.
  */
 public interface SandboxRuntime {
 

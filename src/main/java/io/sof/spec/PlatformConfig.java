@@ -14,7 +14,7 @@ public class PlatformConfig implements Serializable {
 
     public static class Sandbox implements Serializable {
         private static final long serialVersionUID = 1L;
-        /** Container runtime inside the TaskManager. Only "docker" in the PoC. */
+        /** How sandboxes are provided. Only "docker" in the PoC; on a cluster the sandbox is the pod's second container. */
         public String runtime = "docker";
         /** Docker network the task containers join. */
         public String network = "sof-poc";
