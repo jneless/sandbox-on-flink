@@ -1,0 +1,5 @@
+.tools/
+target/
+logs/
+.claude/
+.DS_Store

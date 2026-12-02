@@ -1,0 +1,16 @@
+schema_version = "1.4"
+
+[metadata]
+difficulty = "easy"
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+
+[environment]
+docker_image = "python:3.12-slim"
+cpus = 1
+memory_mb = 512
+workdir = "/app"

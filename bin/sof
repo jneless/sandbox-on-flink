@@ -1,0 +1,37 @@
+#!/bin/bash
+# Launcher for the sandbox-on-flink PoC. Uses the project-local JDK and Maven when present.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ -x "$ROOT/.tools/jdk/Contents/Home/bin/java" ]; then
+  export JAVA_HOME="$ROOT/.tools/jdk/Contents/Home"
+fi
+JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+MVN="mvn"
+[ -x "$ROOT/.tools/maven/bin/mvn" ] && MVN="$ROOT/.tools/maven/bin/mvn"
+
+if [ "${1:-}" = "build" ] || [ ! -f "$ROOT/target/sof.jar" ]; then
+  echo "building..." >&2
+  (cd "$ROOT" && "$MVN" -B -q -DskipTests package)
+  [ "${1:-}" = "build" ] && exit 0
+fi
+
+# Flink and Arrow reach into JDK internals; these are the flags Flink itself ships for Java 17.
+OPENS=(
+  --add-opens=java.base/java.nio=ALL-UNNAMED
+  --add-opens=java.base/sun.nio.ch=ALL-UNNAMED
+  --add-opens=java.base/java.lang=ALL-UNNAMED
+  --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
+  --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+  --add-opens=java.base/java.net=ALL-UNNAMED
+  --add-opens=java.base/java.io=ALL-UNNAMED
+  --add-opens=java.base/java.text=ALL-UNNAMED
+  --add-opens=java.base/java.time=ALL-UNNAMED
+  --add-opens=java.base/java.util=ALL-UNNAMED
+  --add-opens=java.base/java.util.concurrent=ALL-UNNAMED
+  --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED
+  --add-opens=java.base/java.util.concurrent.locks=ALL-UNNAMED
+  --add-exports=java.base/sun.net.util=ALL-UNNAMED
+)
+
+exec "$JAVA" "${OPENS[@]}" -Dsof.home="$ROOT" -cp "$ROOT/target/sof.jar:$ROOT/target/lib/*" io.sof.cli.Main "$@"

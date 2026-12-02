@@ -1,0 +1,15 @@
+# 平台方配置，用户看不到这个文件。
+# 容器运行时、资源上限、Flink 参数都在这里。生产环境中 runtime 指向 Kata TaskManager pod 内的容器运行时。
+
+sandbox:
+  runtime: docker
+  network: sof-poc               # task 容器加入的 Docker 网络，mock LLM 也在这个网络里
+  default-image: python:3.12-slim
+  default-cpus: 1.0              # task 没有声明资源时的沙箱预算
+  default-memory-mb: 1024
+  max-cpus: 2.0                  # task 声明的资源超过上限时按上限执行
+  max-memory-mb: 4096
+
+flink:
+  max-parallelism: 4             # 单个 run 的并发 trial 上限，用户的 max-concurrency 不能超过它
+  checkpoint-interval-ms: 5000

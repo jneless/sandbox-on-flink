@@ -1,0 +1,28 @@
+# 这是用户需要写的全部内容：评测什么，轨迹写到哪里。
+# 这里没有任何 Flink、Kubernetes 或容器相关的配置，那些归平台方管（见 conf/platform.yaml）。
+
+benchmark:
+  tasks:
+    - path: tasks                # Harbor 格式的 task 目录，相对于本文件
+  agents:
+    - name: mini
+      model: mock-good           # 每个 task 都能做对
+      endpoint: http://sof-mock-llm:8000/v1
+    - name: mini
+      model: mock-sloppy         # 每个 task 都会犯一个错
+      endpoint: http://sof-mock-llm:8000/v1
+    - name: mini
+      model: mock-flaky          # 每个 trial 的第一次请求返回 429，用来演示重试
+      endpoint: http://sof-mock-llm:8000/v1
+  attempts: 1
+
+sink:
+  type: lance
+  path: ~/Desktop/agent-eval-lance
+
+pipeline:
+  name: poc-demo
+  max-concurrency: 3
+  retry:
+    max: 1
+    on: [RATE_LIMITED, ENV_ERROR]
